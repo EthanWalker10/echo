@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import json
+import glob
 from typing import Dict, Any, List
 
 from pydantic import BaseModel, Field
@@ -31,11 +32,19 @@ SESSION_FILE = os.path.join(MEMORY_DIR, "current_session.json")
 COMPRESSED_FILE = os.path.join(MEMORY_DIR, "compressed_memory.json")
 METRICS_FILE = os.path.join(MEMORY_DIR, "metrics.json")
 
-def init_memory_dir():
+# Knowledge Base Paths
+KB_DIR = os.path.join("data", "knowledge_base")
+MY_NOTES_DIR = os.path.join(KB_DIR, "my_notes")
+INTERVIEW_POOL_DIR = os.path.join(KB_DIR, "interview_pool")
+VECTOR_CACHE_FILE = os.path.join(KB_DIR, "vector_cache.json")
+
+def init_dirs():
     if not os.path.exists(MEMORY_DIR):
         os.makedirs(MEMORY_DIR)
+    os.makedirs(MY_NOTES_DIR, exist_ok=True)
+    os.makedirs(INTERVIEW_POOL_DIR, exist_ok=True)
 
-init_memory_dir()
+init_dirs()
 
 async def read_json(filepath: str, default: Any) -> Any:
     def _read():
@@ -63,6 +72,106 @@ if api_key:
 else:
     client = None
     logger.warning("GEMINI_API_KEY not found in environment variables.")
+
+async def get_embedding(text: str) -> List[float]:
+    if not client:
+        return []
+    try:
+        response = await asyncio.to_thread(
+            client.models.embed_content,
+            model="gemini-embedding-2",
+            contents=text
+        )
+        return response.embeddings[0].values
+    except Exception as e:
+        logger.error(f"Failed to get embedding: {e}")
+        return []
+
+async def update_vector_cache():
+    """
+    Background utility to scan Markdown files, generate semantic vectors,
+    and cache them along with raw text chunks.
+    """
+    if not client:
+        return
+        
+    cache = await read_json(VECTOR_CACHE_FILE, {})
+    
+    # Scan both directories
+    md_files = []
+    for directory in [MY_NOTES_DIR, INTERVIEW_POOL_DIR]:
+        md_files.extend(glob.glob(os.path.join(directory, "**", "*.md"), recursive=True))
+        
+    updated = False
+    
+    for file_path in md_files:
+        try:
+            mtime = os.path.getmtime(file_path)
+            # Check if file needs updating
+            if file_path in cache and cache[file_path].get("mtime") == mtime:
+                continue
+                
+            with open(file_path, "r", encoding="utf-8") as f:
+                content = f.read()
+                
+            # Simple chunking by double newlines or paragraphs
+            chunks = [c.strip() for c in content.split("\n\n") if len(c.strip()) > 20]
+            if not chunks and content.strip():
+                chunks = [content.strip()]
+                
+            file_cache = {"mtime": mtime, "chunks": []}
+            for chunk in chunks:
+                emb = await get_embedding(chunk)
+                if emb:
+                    file_cache["chunks"].append({
+                        "text": chunk,
+                        "embedding": emb
+                    })
+            
+            cache[file_path] = file_cache
+            updated = True
+            logger.info(f"Updated vector cache for {file_path}")
+        except Exception as e:
+            logger.error(f"Error processing {file_path}: {e}")
+            
+    if updated:
+        await write_json(VECTOR_CACHE_FILE, cache)
+
+def cosine_similarity(v1: List[float], v2: List[float]) -> float:
+    v1_np = np.array(v1)
+    v2_np = np.array(v2)
+    dot_product = np.dot(v1_np, v2_np)
+    norm_v1 = np.linalg.norm(v1_np)
+    norm_v2 = np.linalg.norm(v2_np)
+    return float(dot_product / (norm_v1 * norm_v2)) if norm_v1 > 0 and norm_v2 > 0 else 0.0
+
+async def retrieve_context(query: str, top_k: int = 3) -> List[str]:
+    """
+    Semantic Retrieval Router: Calculate Cosine Similarity between query vector 
+    and all cached vector embeddings. Extract Top 3 chunks.
+    """
+    if not query:
+        return []
+    
+    query_emb = await get_embedding(query)
+    if not query_emb:
+        return []
+        
+    cache = await read_json(VECTOR_CACHE_FILE, {})
+    if not cache:
+        return []
+        
+    results = []
+    for file_path, file_data in cache.items():
+        for chunk_data in file_data.get("chunks", []):
+            chunk_text = chunk_data.get("text")
+            chunk_emb = chunk_data.get("embedding")
+            if chunk_text and chunk_emb:
+                sim = cosine_similarity(query_emb, chunk_emb)
+                results.append((sim, chunk_text))
+                
+    results.sort(key=lambda x: x[0], reverse=True)
+    return [text for sim, text in results[:top_k]]
 
 async def record_audio() -> str:
     """
@@ -128,13 +237,27 @@ async def chat_with_gemini(audio_path: str) -> Dict[str, Any]:
     session_data = await read_json(SESSION_FILE, [])
     compressed_data = await read_json(COMPRESSED_FILE, {})
     
+    # Semantic Retrieval Router: extract latest interviewer question
+    latest_question = ""
+    if session_data:
+        latest_question = session_data[-1].get("assistant_asked", "")
+        
+    retrieved_chunks = await retrieve_context(latest_question, top_k=2)
+    context_text = "\n\n".join(retrieved_chunks) if retrieved_chunks else "No specific technical context found."
+    
     prompt = (
         "You are an English technical interviewer. Evaluate the user's spoken response.\n\n"
         "### User's Memory Profile (Weaknesses & Topics to Focus On):\n"
         f"{json.dumps(compressed_data, indent=2)}\n\n"
         "### Recent Dialogue History (Last 3 Rounds):\n"
         f"{json.dumps(session_data, indent=2)}\n\n"
+        "### [RELEVANT_TECHNICAL_CONTEXT]\n"
+        f"{context_text}\n\n"
         "### Instructions:\n"
+        "CORE RULE A (Strict English Conduction):\n"
+        "Read and analyze the retrieved bilingual (Chinese/English) technical notes to thoroughly understand the user's engineering background and current tech stack. However, you must conduct the entire interview, technical critique, and follow-up sequence ENTIRELY in native, high-level English engineering terminology.\n\n"
+        "CORE RULE B (The Adversarial Trap Mechanism):\n"
+        "Actively audit the injected `[RELEVANT_TECHNICAL_CONTEXT]` chunks. If you detect any technical fallacies, architectural flaws, or clear conceptual errors within the user's notes (e.g., a flawed understanding of 2PC, thread memory isolation, or consensus protocols), do NOT repeat or validate the error. Instead, intentionally design a subtle 'trap question' or a challenging production scenario in your `next_question` to test whether the user possesses the critical thinking and depth to identify, debug, and self-correct their own written mistakes under pressure.\n\n"
         "CRITICAL: You must ONLY evaluate what the user actually said in the audio regarding the CURRENT question. "
         "Do NOT penalize the user for concepts or standards that you plan to ask in 'next_question' but haven't been tested yet.\n"
         "If the user scores high (e.g., tech_correctness_score >= 8.5), aggressively check if they have now mastered any of their past 'weak_tech_concepts' or 'weak_grammar' and list them in resolved_weak_tech_concepts or resolved_weak_grammar.\n"
@@ -295,6 +418,9 @@ async def main_loop() -> None:
     Orchestrate the main workflow inside an infinite loop.
     """
     console.print("[bold green]Welcome to Project Echo - AI Interview Assistant[/bold green]")
+    
+    # Initialize Vector Cache asynchronously in the background
+    asyncio.create_task(update_vector_cache())
     
     while True:
         try:
