@@ -6,6 +6,17 @@ from ..core.logger import logger
 from ..core.constants import TTS_VOICE
 from ..core.paths import TEMP_TTS_PATH
 
+async def synthesize_audio(text: str) -> str:
+    """
+    Synthesize text to an mp3 file using edge-tts and return the file path.
+    """
+    if not text:
+        return None
+    
+    communicate = edge_tts.Communicate(text, TTS_VOICE)
+    await communicate.save(TEMP_TTS_PATH)
+    return TEMP_TTS_PATH
+
 async def play_audio(text: str, console) -> None:
     """
     Synthesize and stream-play the provided text using edge-tts.
@@ -14,12 +25,11 @@ async def play_audio(text: str, console) -> None:
         return
 
     console.print("[cyan]Synthesizing speech...[/cyan]")
-    communicate = edge_tts.Communicate(text, TTS_VOICE)
-    await communicate.save(TEMP_TTS_PATH)
+    audio_path = await synthesize_audio(text)
     
     console.print("[cyan]Playing audio...[/cyan]")
     pygame.mixer.init()
-    pygame.mixer.music.load(TEMP_TTS_PATH)
+    pygame.mixer.music.load(audio_path)
     pygame.mixer.music.play()
     
     while pygame.mixer.music.get_busy():
@@ -27,5 +37,5 @@ async def play_audio(text: str, console) -> None:
         
     pygame.mixer.quit()
     
-    if os.path.exists(TEMP_TTS_PATH):
-        os.remove(TEMP_TTS_PATH)
+    if os.path.exists(audio_path):
+        os.remove(audio_path)
