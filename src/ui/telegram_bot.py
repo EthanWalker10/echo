@@ -46,8 +46,8 @@ class TelegramBot:
         self.app = (
             ApplicationBuilder()
             .token(self.token)
-            .proxy_url(proxy_url)
-            .get_updates_proxy_url(proxy_url)
+            .proxy(proxy_url)
+            .get_updates_proxy(proxy_url)
             .build()
         )
         self._setup_handlers()

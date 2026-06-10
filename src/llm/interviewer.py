@@ -1,6 +1,7 @@
 import asyncio
 import json
 from typing import Dict, Any
+from tenacity import retry, stop_after_attempt, wait_exponential
 from ..core.logger import logger
 from ..core.llm_client import gemini_client
 from ..core.constants import GEMINI_CHAT_MODEL
@@ -13,6 +14,7 @@ class Interviewer:
             raise ValueError("Gemini client is not initialized. Please check your GEMINI_API_KEY.")
         self.client = gemini_client
 
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
     async def chat(self, audio_path: str, compressed_data: dict, session_data: list, context_text: str) -> Dict[str, Any]:
         """
         Upload the .wav file directly to the Gemini Multimodal API.

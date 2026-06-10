@@ -3,7 +3,7 @@ import sys
 from src.core.paths import init_dirs
 from src.ui.telegram_bot import TelegramBot
 
-async def main():
+def main():
     # Initialize necessary directories
     init_dirs()
     
@@ -17,11 +17,11 @@ async def main():
     # Start the Telegram Bot
     bot = TelegramBot()
     # run() is a blocking call in python-telegram-bot
+    # It manages its own event loop internally.
     bot.run()
 
 if __name__ == "__main__":
     try:
-        # main() now handles the blocking loop via bot.run()
-        asyncio.run(main())
+        main()
     except KeyboardInterrupt:
         sys.exit(0)
